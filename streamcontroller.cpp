@@ -2,116 +2,114 @@
 #include <QNetworkInterface>
 #include <QFileInfo>
 #include <QSettings>
-#include <QTimer>
-#include <QDebug>
-#include <QCoreApplication>
-#include <QTcpSocket>
 #include <QRegularExpression>
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QTcpSocket>
 
 StreamController::StreamController(QObject *parent)
-    : QObject{parent}
-    , m_mediamtxProc(new QProcess(this))
-    , m_ffmpegProc(new QProcess(this))
-    , m_isRunning(false)
-    , m_stopping(false)
-    , m_waitingForPort(false)
-    , m_portProbe(new QTcpSocket(this))
+    : QObject(parent)
+    , m_model(new StreamModel(this))
+    , m_log(new LogModel(300, this))
+    , m_serverProc(new QProcess(this))
+    , m_serverKillTimer(new QTimer(this))
+    , m_probe(new QTcpSocket(this))
 {
-    // 恢复上次使用过的路径（main.cpp 里已设置组织名/应用名）
+    // 恢复上次使用过的路径(main.cpp 里已设置组织名/应用名)
     QSettings settings;
     m_mediamtxPath = settings.value("paths/mediamtx").toString();
     m_ffmpegPath = settings.value("paths/ffmpeg").toString();
-    m_videoPath = settings.value("paths/video").toString();
 
-    // MediaMTX 的输出必须持续读取并丢弃：
-    // 否则 Windows 管道缓冲（几 KB）写满后，mediamtx 会阻塞在写日志上，表现为推流中途卡死
-    connect(m_mediamtxProc, &QProcess::readyReadStandardOutput, this, [this](){
-        m_mediamtxProc->readAllStandardOutput();
-    });
-    connect(m_mediamtxProc, &QProcess::readyReadStandardError, this, [this](){
-        const QStringList lines = QString::fromLocal8Bit(m_mediamtxProc->readAllStandardError())
-                                       .split(QRegularExpression("[\\r\\n]+"), Qt::SkipEmptyParts);
-        m_mediamtxTail = lines.mid(qMax(0, lines.size() - 8)); // 留最后几行用于报错
+    refreshLocalIps();
+    if (m_localIps.isEmpty())
+        m_localIps << QStringLiteral("127.0.0.1");
+    m_selectedIp = m_localIps.first();
+
+    m_serverKillTimer->setSingleShot(true);
+    connect(m_serverKillTimer, &QTimer::timeout, this, [this](){
+        if (m_serverProc->state() != QProcess::NotRunning)
+            m_serverProc->kill();
     });
 
-    // 捕获 mediamtx 的报错
-    connect(m_mediamtxProc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error){
-        if (error == QProcess::FailedToStart) {
-            emit errorOccurred("MediaMTX 启动失败！请检查路径是否正确，或者是否有权限运行。");
-            setRunning(false);
+    // MediaMTX 的输出必须持续读取,否则 Windows 管道缓冲写满后它会卡死在写日志上
+    connect(m_serverProc, &QProcess::readyReadStandardOutput, this, [this](){
+        m_serverProc->readAllStandardOutput();
+    });
+    connect(m_serverProc, &QProcess::readyReadStandardError, this, [this](){
+        const QStringList lines = QString::fromLocal8Bit(m_serverProc->readAllStandardError())
+                                      .split(QRegularExpression("[\\r\\n]+"), Qt::SkipEmptyParts);
+        if (!lines.isEmpty()) {
+            m_mediamtxTail.append(lines);
+            if (m_mediamtxTail.size() > 8)
+                m_mediamtxTail = m_mediamtxTail.mid(m_mediamtxTail.size() - 8);
         }
     });
 
-    // MediaMTX 运行中退出（崩溃/被外部杀掉）：复位状态，展示它最后的输出以便定位
-    connect(m_mediamtxProc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus){
-        if (m_isRunning && !m_stopping) {
-            QString tail = m_mediamtxTail.isEmpty() ? QString() : (" 最后输出: " + m_mediamtxTail.join(" | "));
-            emit errorOccurred(QString("MediaMTX 意外退出(exit=%1)，推流已中断。%2").arg(exitCode).arg(tail));
-            setRunning(false);
+    connect(m_serverProc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error){
+        if (error == QProcess::FailedToStart)
+            serverStartFailed(QStringLiteral("MediaMTX 启动失败!请检查路径是否正确,或是否有权限运行。"));
+    });
+
+    connect(m_serverProc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus){
+        m_serverKillTimer->stop();
+        if (m_stoppingServer)
+            return; // 主动停止,静默
+        const QString tail = m_mediamtxTail.isEmpty() ? QString() : m_mediamtxTail.join(" | ");
+        if (m_serverReady) {
+            // 端口可能仍被占着(残留进程),各路流会随 ffmpeg 报错自行暴露
+            m_serverReady = false;
+            log(QString("MediaMTX 进程已退出(exit=%1)%2").arg(exitCode)
+                    .arg(tail.isEmpty() ? QString() : (" 最后输出: " + tail)), true);
+        } else if (m_probing) {
+            // 启动即退出:多半是 8554 被残留进程占用或配置问题;探测仍在跑,由超时逻辑收尾
+            log(QString("MediaMTX 启动即退出(exit=%1)%2").arg(exitCode)
+                    .arg(tail.isEmpty() ? QString() : (" 最后输出: " + tail)), true);
         }
     });
 
-    // 捕获 ffmpeg 的报错
-    connect(m_ffmpegProc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error){
-        if (error == QProcess::FailedToStart) {
-            emit errorOccurred("FFmpeg 启动失败！请检查路径是否正确。");
-            stopAll(); // 如果 ffmpeg 起不来，就把 mediamtx 也关了
+    // 端口探测:连上 8554 = 服务就绪
+    connect(m_probe, &QTcpSocket::connected, this, [this](){
+        if (!m_probing)
+            return;
+        m_probing = false;
+        m_probe->abort(); // 只探测连通性,立即断开
+        if (!m_serverReady) {
+            m_serverReady = true;
+            if (m_serverProc->state() == QProcess::NotRunning)
+                log(QStringLiteral("端口 8554 已有服务在监听(可能是残留的 mediamtx 进程),直接复用。"
+                                   "如需彻底重置,请先结束该进程。"));
+            else
+                log(QStringLiteral("RTSP 服务已就绪(127.0.0.1:8554)。"));
         }
+        launchPending();
     });
-
-    // FFmpeg 真正跑起来后才通知 QML（QML 依据这条消息弹出地址对话框）
-    connect(m_ffmpegProc, &QProcess::started, this, [this](){
-        emit statusMessage("推流已启动！");
-        emit statusMessage("==================================");
-    });
-
-    // FFmpeg 运行中退出：复位状态，避免界面卡在“运行中”
-    connect(m_ffmpegProc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus){
-        if (m_isRunning && !m_stopping) {
-            emit errorOccurred(QString("FFmpeg 意外退出(exit=%1)，推流已中断。").arg(exitCode));
-            setRunning(false);
-        }
-    });
-
-    // 捕获 ffmpeg 的推流输出。进度行(frame=...)走 progressMessage 单行覆盖，
-    // 只有错误进日志——否则日志区无限增长，长时间运行后内存耗尽崩溃
-    connect(m_ffmpegProc, &QProcess::readyReadStandardError, this, [this](){
-        const QString chunk = QString::fromLocal8Bit(m_ffmpegProc->readAllStandardError());
-        const QStringList lines = chunk.split(QRegularExpression("[\\r\\n]+"), Qt::SkipEmptyParts);
-        static const QRegularExpression reTime("time=(\\d+:\\d+:\\d+)");
-        for (const QString &raw : lines) {
-            const QString line = raw.trimmed();
-            if (line.contains("frame=")) {
-                const QRegularExpressionMatch m = reTime.match(line);
-                emit progressMessage(m.hasMatch() ? ("推流进行中，已推 " + m.captured(1))
-                                                  : QStringLiteral("推流进行中..."));
-            } else if (line.contains("Error", Qt::CaseInsensitive)) {
-                emit statusMessage(line);
-            }
-        }
-    });
-
-    // 端口探测：连上 8554 说明 RTSP 服务就绪，立刻启动 ffmpeg
-    connect(m_portProbe, &QTcpSocket::connected, this, [this](){
-        if (!m_waitingForPort) return;
-        m_waitingForPort = false;
-        m_portProbe->abort(); // 只探测连通性，立即断开
-        launchFfmpeg();
-    });
-    // 没连上(服务还没监听)：250ms 后重试，直到连通或超时
-    connect(m_portProbe, &QAbstractSocket::errorOccurred, this, [this](QAbstractSocket::SocketError){
-        if (!m_waitingForPort) return;
+    // 没连上:250ms 后重试,直到连通或超时
+    connect(m_probe, &QAbstractSocket::errorOccurred, this, [this](QAbstractSocket::SocketError){
+        if (!m_probing)
+            return;
         QTimer::singleShot(250, this, [this](){
-            if (m_waitingForPort)
-                m_portProbe->connectToHost(QHostAddress::LocalHost, 8554);
+            if (m_probing)
+                m_probe->connectToHost(QHostAddress::LocalHost, 8554);
         });
     });
+
+    loadVideoList();
+    recomputeSummary();
 }
 
 StreamController::~StreamController()
 {
-    // 确保程序退出时清理子进程
-    stopAll();
+    // 退出时同步终结所有子进程,防止孤儿 ffmpeg/mediamtx 占用 8554
+    for (StreamItem *it : m_model->items())
+        it->killNow();
+    if (m_serverProc->state() != QProcess::NotRunning) {
+        m_stoppingServer = true;
+        m_serverProc->terminate();
+        if (!m_serverProc->waitForFinished(800)) {
+            m_serverProc->kill();
+            m_serverProc->waitForFinished(400);
+        }
+    }
 }
 
 QString StreamController::mediamtxPath() const { return m_mediamtxPath; }
@@ -136,134 +134,359 @@ void StreamController::setFfmpegPath(const QString &path)
     }
 }
 
-QString StreamController::videoPath() const { return m_videoPath; }
+bool StreamController::isAnyRunning() const { return m_anyRunning; }
+bool StreamController::canStartAny() const { return m_canStartAny; }
+QString StreamController::summaryText() const { return m_summaryText; }
+QStringList StreamController::localIps() const { return m_localIps; }
+QString StreamController::selectedIp() const { return m_selectedIp; }
 
-void StreamController::setVideoPath(const QString &path)
+void StreamController::setSelectedIp(const QString &ip)
 {
-    if (m_videoPath != path) {
-        m_videoPath = path;
-        QSettings().setValue("paths/video", m_videoPath);
-        emit videoPathChanged();
+    if (m_selectedIp != ip && !ip.isEmpty()) {
+        m_selectedIp = ip;
+        emit selectedIpChanged();
     }
 }
 
-bool StreamController::isRunning() const { return m_isRunning; }
+StreamModel *StreamController::streamModel() const { return m_model; }
+LogModel *StreamController::logModel() const { return m_log; }
 
-void StreamController::setRunning(bool running)
+void StreamController::log(const QString &msg, bool isError)
 {
-    if (m_isRunning != running) {
-        m_isRunning = running;
-        emit isRunningChanged();
-    }
+    m_log->append(msg, isError);
 }
 
-void StreamController::startStream(const QString &videoPath)
+// ---------------------------------------------------------------- 视频列表
+
+void StreamController::addVideos(const QVariantList &files)
 {
-    if (m_isRunning) return;
-
-    setRunning(true);
-    m_stopping = false;
-    emit statusMessage("==================================");
-    emit statusMessage("正在启动 MediaMTX...");
-
-    // 1. 启动 MediaMTX
-    QFileInfo mediamtxInfo(m_mediamtxPath);
-    m_mediamtxProc->setWorkingDirectory(mediamtxInfo.absolutePath()); // 极其重要：设置工作目录，确保能读取同目录下的配置文件和依赖
-    m_mediamtxTail.clear();
-    m_mediamtxProc->start(m_mediamtxPath);
-
-    if (!m_mediamtxProc->waitForStarted(3000)) {
-        emit errorOccurred("MediaMTX 启动超时，请检查路径。");
-        setRunning(false);
-        return;
-    }
-
-    emit statusMessage("MediaMTX 已启动，正在探测 RTSP 端口(8554)...");
-
-    // 2. 探测 8554 端口就绪后启动 FFmpeg（取代原来的固定 1.5 秒延时）
-    m_pendingVideoPath = videoPath;
-    m_waitingForPort = true;
-    m_portProbe->abort();
-    m_portProbe->connectToHost(QHostAddress::LocalHost, 8554);
-
-    QTimer::singleShot(5000, this, [this](){
-        if (m_waitingForPort && m_portProbe->state() != QAbstractSocket::ConnectedState) {
-            emit errorOccurred("RTSP 端口 8554 在 5 秒内未就绪，推流取消。");
-            m_waitingForPort = false;
-            stopAll();
+    int added = 0;
+    for (const QVariant &v : files) {
+        QUrl url = v.toUrl();
+        QString path = url.isLocalFile() ? url.toLocalFile() : v.toString();
+        if (path.isEmpty())
+            continue;
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile()) {
+            log("文件不存在,已跳过: " + path, true);
+            continue;
         }
+        StreamItem *it = new StreamItem(path, uniqueKey(info.fileName()));
+        connectItem(it);
+        m_model->appendItem(it);
+        ++added;
+    }
+    if (added > 0) {
+        log(QString("已导入 %1 个视频。").arg(added));
+        saveVideoList();
+        recomputeSummary();
+    }
+}
+
+void StreamController::removeStream(int row)
+{
+    StreamItem *it = m_model->itemAt(row);
+    if (!it || m_pendingRemove.contains(it))
+        return;
+    if (it->isActive()) {
+        // 先停进程,结束后再真正移除
+        connect(it, &StreamItem::processEnded, this, [this, it](){
+            if (m_pendingRemove.remove(it))
+                removeItemRow(it);
+        }, Qt::SingleShotConnection);
+        m_pendingRemove.insert(it);
+        log(QString("[%1] 正在停止,进程结束后将移除。").arg(it->streamKey()));
+        it->stop();
+    } else {
+        removeItemRow(it);
+    }
+}
+
+void StreamController::removeItemRow(StreamItem *item)
+{
+    const int row = m_model->rowOf(item);
+    if (row < 0)
+        return;
+    log(QString("已移除 [%1]。").arg(item->streamKey()));
+    m_model->removeRow(row);
+    saveVideoList();
+    recomputeSummary();
+}
+
+void StreamController::connectItem(StreamItem *item)
+{
+    connect(item, &StreamItem::stateChanged, this, [this](){
+        recomputeSummary();
+        maybeStopServer();
+    });
+    connect(item, &StreamItem::logLine, this, [this](const QString &msg, bool isError){
+        log(msg, isError);
     });
 }
 
-void StreamController::launchFfmpeg()
+// 流名:文件名清理为 [A-Za-z0-9_-](URL 复制粘贴安全),全中文/过短回退 stream<N>,重名加序号
+QString StreamController::uniqueKey(const QString &fileName) const
 {
-    emit statusMessage("端口就绪，正在启动 FFmpeg 推流...");
+    const QString base = QFileInfo(fileName).completeBaseName();
+    QString key;
+    for (const QChar &c : base) {
+        const ushort u = c.unicode();
+        if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')
+            || u == '-' || u == '_') {
+            key += c;
+        } else {
+            key += '_';
+        }
+    }
+    if (key.size() < 2)
+        key = QStringLiteral("stream");
 
-    QFileInfo ffmpegInfo(m_ffmpegPath);
-    m_ffmpegProc->setWorkingDirectory(ffmpegInfo.absolutePath()); // 极其重要：让 ffmpeg 能找到同目录的 dll
+    QSet<QString> existing;
+    for (StreamItem *it : m_model->items())
+        existing.insert(it->streamKey());
+    if (!existing.contains(key))
+        return key;
+    for (int i = 2;; ++i) {
+        const QString candidate = key + QString("-%1").arg(i);
+        if (!existing.contains(candidate))
+            return candidate;
+    }
+}
 
-    // 构建命令参数 (通过 QStringList 自动处理路径中的空格)
-    QStringList args;
-    args << "-re"
-         << "-stream_loop" << "-1"
-         << "-i" << m_pendingVideoPath
-         << "-c" << "copy"
-         << "-f" << "rtsp"
-         << "rtsp://127.0.0.1:8554/mystream";
+void StreamController::saveVideoList() const
+{
+    QStringList paths;
+    for (StreamItem *it : m_model->items())
+        paths << it->videoPath();
+    QSettings().setValue("videos/list", paths);
+}
 
-    m_ffmpegProc->start(m_ffmpegPath, args);
-    // 启动结果由 started/errorOccurred/finished 信号异步上报，不再同步等待
+void StreamController::loadVideoList()
+{
+    const QStringList videos = QSettings().value("videos/list").toStringList();
+    int loaded = 0;
+    for (const QString &path : videos) {
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile()) {
+            log("跳过不存在的视频: " + path, true);
+            continue;
+        }
+        StreamItem *it = new StreamItem(path, uniqueKey(info.fileName()));
+        connectItem(it);
+        m_model->appendItem(it);
+        ++loaded;
+    }
+    if (loaded > 0)
+        log(QString("已恢复上次的 %1 个视频。").arg(loaded));
+}
+
+// ---------------------------------------------------------------- 启停控制
+
+void StreamController::startStream(int row)
+{
+    StreamItem *it = m_model->itemAt(row);
+    if (!it)
+        return;
+    if (m_mediamtxPath.isEmpty() || m_ffmpegPath.isEmpty()) {
+        log(QStringLiteral("请先配置 mediamtx 与 ffmpeg 路径。"), true);
+        return;
+    }
+    if (!it->canStart())
+        return;
+    it->queue();
+    ensureServerRunning();
+}
+
+void StreamController::stopStream(int row)
+{
+    StreamItem *it = m_model->itemAt(row);
+    if (it)
+        it->stop();
+}
+
+void StreamController::startAll()
+{
+    if (m_mediamtxPath.isEmpty() || m_ffmpegPath.isEmpty()) {
+        log(QStringLiteral("请先配置 mediamtx 与 ffmpeg 路径。"), true);
+        return;
+    }
+    bool queued = false;
+    for (StreamItem *it : m_model->items()) {
+        if (it->canStart()) {
+            it->queue();
+            queued = true;
+        }
+    }
+    if (queued)
+        ensureServerRunning();
 }
 
 void StreamController::stopAll()
 {
-    if (!m_isRunning) return;
-
-    m_stopping = true;
-    m_waitingForPort = false;
-    m_portProbe->abort();
-    emit statusMessage("正在关闭进程...");
-
-    // 先关 FFmpeg
-    if (m_ffmpegProc->state() != QProcess::NotRunning) {
-        m_ffmpegProc->terminate(); // 发送 WM_CLOSE 请求正常退出
-        if (!m_ffmpegProc->waitForFinished(1000)) {
-            m_ffmpegProc->kill(); // 1 秒内没退就强制杀进程
-            m_ffmpegProc->waitForFinished(500);
-        }
-    }
-
-    // 再关 MediaMTX
-    if (m_mediamtxProc->state() != QProcess::NotRunning) {
-        m_mediamtxProc->terminate();
-        if (!m_mediamtxProc->waitForFinished(1000)) {
-            m_mediamtxProc->kill();
-            m_mediamtxProc->waitForFinished(500);
-        }
-    }
-
-    m_stopping = false;
-    setRunning(false);
-    emit statusMessage("所有进程已关闭。");
+    for (StreamItem *it : m_model->items())
+        it->stop();
+    stopServer();
+    log(QStringLiteral("已请求全部停止。"));
 }
 
-QStringList StreamController::getLocalIps() const
+// ---------------------------------------------------------------- MediaMTX 服务
+
+void StreamController::ensureServerRunning()
 {
-    QStringList ipList;
-    const QHostAddress localAddress = QHostAddress::LocalHost;
-    for (const QHostAddress &address : QNetworkInterface::allAddresses()) {
-        if (address.protocol() == QAbstractSocket::IPv4Protocol && address != localAddress) {
-            ipList.append(address.toString());
-        }
+    if (m_serverReady) {
+        launchPending();
+        return;
     }
-    // 如果没找到，保底给个本机地址
-    if (ipList.isEmpty()) ipList.append("127.0.0.1");
-    return ipList;
+    if (m_probing)
+        return; // 已在启动/探测中,就绪后自动补发
+
+    if (m_mediamtxPath.isEmpty()) {
+        serverStartFailed(QStringLiteral("未配置 mediamtx 路径。"));
+        return;
+    }
+
+    log("==================================");
+    log("正在启动 MediaMTX...");
+    m_stoppingServer = false;
+    m_mediamtxTail.clear();
+    QFileInfo info(m_mediamtxPath);
+    m_serverProc->setWorkingDirectory(info.absolutePath()); // 确保能读同目录配置和依赖
+    m_serverProc->start(m_mediamtxPath);
+    // 启动失败由 errorOccurred(FailedToStart) 处理;端口就绪由探测处理
+
+    startProbe(5000);
+}
+
+void StreamController::startProbe(int timeoutMs)
+{
+    m_probing = true;
+    m_probe->abort();
+    m_probe->connectToHost(QHostAddress::LocalHost, 8554);
+    QTimer::singleShot(timeoutMs, this, [this](){
+        if (m_probing && m_probe->state() != QAbstractSocket::ConnectedState) {
+            m_probing = false;
+            m_probe->abort();
+            serverStartFailed(QStringLiteral("RTSP 端口 8554 在 5 秒内未就绪,推流取消。"));
+        }
+    });
+}
+
+void StreamController::launchPending()
+{
+    if (m_ffmpegPath.isEmpty()) {
+        serverStartFailed(QStringLiteral("未配置 ffmpeg 路径。"));
+        return;
+    }
+    for (StreamItem *it : m_model->items()) {
+        if (it->state() == StreamItem::Queued)
+            it->launch(m_ffmpegPath);
+    }
+}
+
+void StreamController::serverStartFailed(const QString &reason)
+{
+    m_probing = false;
+    m_probe->abort();
+    log(reason, true);
+    for (StreamItem *it : m_model->items())
+        it->reset(); // 排队中的条目收回空闲(已拉起的 ffmpeg 会因服务不通自行报错)
+    stopServer();
+    recomputeSummary();
+}
+
+void StreamController::stopServer()
+{
+    m_serverReady = false;
+    m_probing = false;
+    m_probe->abort();
+    if (m_serverProc->state() == QProcess::NotRunning)
+        return;
+    m_stoppingServer = true;
+    log(QStringLiteral("正在停止 MediaMTX..."));
+    m_serverProc->terminate();
+    m_serverKillTimer->start(1500);
+}
+
+void StreamController::maybeStopServer()
+{
+    if (m_stoppingServer)
+        return; // 已在停止流程中
+    if (!m_serverReady && m_serverProc->state() == QProcess::NotRunning)
+        return;
+    for (StreamItem *it : m_model->items()) {
+        if (it->isActive())
+            return;
+    }
+    stopServer();
+    log(QStringLiteral("所有流已停止,MediaMTX 服务已自动关闭。"));
+}
+
+void StreamController::recomputeSummary()
+{
+    int active = 0;
+    int startable = 0;
+    const QList<StreamItem *> items = m_model->items();
+    for (StreamItem *it : items) {
+        if (it->isActive())
+            ++active;
+        if (it->canStart())
+            ++startable;
+    }
+    m_anyRunning = active > 0;
+    m_canStartAny = startable > 0;
+    m_summaryText = items.isEmpty()
+                        ? QStringLiteral("尚未导入视频")
+                        : QString("共 %1 个视频 · %2 路推流中").arg(items.size()).arg(active);
+    emit stateSummaryChanged();
+}
+
+// ---------------------------------------------------------------- 地址与剪贴板
+
+QString StreamController::rtspUrl(int row) const
+{
+    StreamItem *it = m_model->itemAt(row);
+    if (!it)
+        return {};
+    const QString ip = m_selectedIp.isEmpty() ? QStringLiteral("127.0.0.1") : m_selectedIp;
+    return QString("rtsp://%1:8554/%2").arg(ip, it->streamKey());
+}
+
+int StreamController::copyAllUrls()
+{
+    QStringList urls;
+    const QList<StreamItem *> items = m_model->items();
+    for (int i = 0; i < items.size(); ++i) {
+        if (items.at(i)->state() == StreamItem::Streaming)
+            urls << rtspUrl(i);
+    }
+    if (!urls.isEmpty())
+        copyToClipboard(urls.join('\n'));
+    return urls.size();
+}
+
+void StreamController::copyToClipboard(const QString &text)
+{
+    QGuiApplication::clipboard()->setText(text, QClipboard::Clipboard);
+}
+
+void StreamController::refreshLocalIps()
+{
+    QStringList ips;
+    for (const QHostAddress &address : QNetworkInterface::allAddresses()) {
+        if (address.protocol() == QAbstractSocket::IPv4Protocol && address != QHostAddress::LocalHost)
+            ips.append(address.toString());
+    }
+    if (ips.isEmpty())
+        ips.append(QStringLiteral("127.0.0.1"));
+    if (m_localIps != ips) {
+        m_localIps = ips;
+        emit localIpsChanged();
+    }
 }
 
 QString StreamController::toLocalPath(const QUrl &url) const
 {
-    // FileDialog 给的是 file:// URL；直接字符串替换会把空格变成 %20 导致路径失效
+    // FileDialog 给的是 file:// URL;直接字符串替换会把空格变成 %20 导致路径失效
     const QString local = url.toLocalFile();
     return local.isEmpty() ? url.toString() : local;
 }

@@ -5,18 +5,22 @@ import QtQuick.Dialogs
 import QtQuick.Window
 
 ApplicationWindow {
-    width: 750
-    height: 600
+    id: root
+    width: 860
+    height: 640
+    minimumWidth: 800
+    minimumHeight: 580
     visible: true
-    title: qsTr("RTSP 推流控制工具")
+    title: qsTr("RTSP 多路推流控制台")
     color: "#1e1e1e"
 
-    // --- 自定义组件 ---
+    // ---------- 自定义组件 ----------
     component MyLabel: Label { color: "#ffffff"; font.pixelSize: 14 }
 
     component MyTextField: TextField {
         color: "#ffffff"
         placeholderTextColor: "#888888"
+        selectByMouse: true
         background: Rectangle {
             implicitWidth: 200; implicitHeight: 30
             color: "#2d2d2d"; border.color: "#555555"; radius: 4
@@ -28,7 +32,7 @@ ApplicationWindow {
     component MyButton: Button {
         id: control
         contentItem: Text {
-            text: control.text; font.pixelSize: 14; color: "#ffffff"
+            text: control.text; font.pixelSize: 13; color: "#ffffff"
             horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
         }
         background: Rectangle {
@@ -38,228 +42,369 @@ ApplicationWindow {
         }
     }
 
-    // --- 弹窗：展示推流地址 ---
-    Dialog {
-        id: urlDialog
-        title: "推流成功"
-        modal: true
-        anchors.centerIn: parent
-        width: 500
-        background: Rectangle { color: "#2d2d2d"; radius: 6; border.color: "#555" }
-
-        ColumnLayout {
-            width: parent.width
-            spacing: 15
-
-            MyLabel { text: "请选择你的局域网 IP 并复制地址："; font.bold: true }
-
-            Repeater {
-                model: streamController.getLocalIps() // 从 C++ 获取 IP 列表
-                delegate: RowLayout {
-                    Layout.fillWidth: true
-                    MyTextField {
-                        text: "rtsp://" + modelData + ":8554/mystream"
-                        readOnly: true
-                        Layout.fillWidth: true
-                    }
-                    MyButton {
-                        text: "复制"
-                        implicitWidth: 60
-                        onClicked: {
-                            // 复制到剪贴板
-                            textInputHelper.text = "rtsp://" + modelData + ":8554/mystream"
-                            textInputHelper.selectAll()
-                            textInputHelper.copy()
-                            toastLabel.text = "已复制！"
-                            toastLabel.visible = true
-                            toastTimer.start()
-                        }
-                    }
-                }
+    component MyComboBox: ComboBox {
+        id: combo
+        contentItem: Text {
+            leftPadding: 8
+            text: combo.displayText
+            color: "#ffffff"; font.pixelSize: 13
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+        }
+        indicator: Text {
+            x: combo.width - width - 8
+            y: (combo.height - height) / 2
+            text: "▾"; color: "#aaaaaa"; font.pixelSize: 12
+        }
+        background: Rectangle {
+            implicitWidth: 150; implicitHeight: 30
+            color: "#2d2d2d"; border.color: "#555555"; radius: 4
+        }
+        delegate: ItemDelegate {
+            required property string modelData
+            required property int index
+            width: combo.width
+            contentItem: Text {
+                leftPadding: 8
+                text: modelData
+                color: "#ffffff"; font.pixelSize: 13
+                verticalAlignment: Text.AlignVCenter
             }
-            MyButton {
-                text: "关闭"
-                Layout.alignment: Qt.AlignRight
-                onClicked: urlDialog.close()
+            highlighted: combo.highlightedIndex === index
+            background: Rectangle { color: highlighted ? "#0078d7" : "#2d2d2d" }
+        }
+        popup: Popup {
+            y: combo.height + 2
+            width: combo.width
+            padding: 1
+            background: Rectangle { color: "#2d2d2d"; border.color: "#555555"; radius: 4 }
+            contentItem: ListView {
+                clip: true
+                implicitHeight: contentHeight
+                model: combo.popup.visible ? combo.delegateModel : null
+                currentIndex: combo.highlightedIndex
             }
         }
     }
 
-    // 隐藏的 TextEdit 专门用来操作剪贴板
-    TextEdit { id: textInputHelper; visible: false }
-
-    // 复制成功的提示
-    Label {
-        id: toastLabel
-        text: "已复制！"
-        color: "#00ff00"
-        anchors.top: parent.top
-        anchors.right: parent.right
-        anchors.margins: 20
-        visible: false
-        font.pixelSize: 16
-    }
-    Timer { id: toastTimer; interval: 2000; onTriggered: toastLabel.visible = false }
-
-    // --- 文件选择器 ---
-    FileDialog { id: mediamtxDialog; title: "选择 mediamtx.exe"; nameFilters: ["可执行文件 (*.exe)"];
+    // ---------- 文件选择器 ----------
+    FileDialog {
+        id: mediamtxDialog
+        title: "选择 mediamtx.exe"
+        nameFilters: ["可执行文件 (*.exe)"]
         onAccepted: {
             const p = streamController.toLocalPath(selectedFile)
             streamController.mediamtxPath = p
             mediamtxPathInput.text = p
-        } }
-    FileDialog { id: ffmpegDialog; title: "选择 ffmpeg.exe"; nameFilters: ["可执行文件 (*.exe)"];
+        }
+    }
+    FileDialog {
+        id: ffmpegDialog
+        title: "选择 ffmpeg.exe"
+        nameFilters: ["可执行文件 (*.exe)"]
         onAccepted: {
             const p = streamController.toLocalPath(selectedFile)
             streamController.ffmpegPath = p
             ffmpegPathInput.text = p
-        } }
-    FileDialog { id: videoDialog; title: "选择视频文件"; nameFilters: ["视频文件 (*.mp4 *.mkv *.ts *.avi)"];
-        onAccepted: {
-            const p = streamController.toLocalPath(selectedFile)
-            streamController.videoPath = p
-            videoPathInput.text = p
-        } }
+        }
+    }
+    FileDialog {
+        id: videoDialog
+        title: "选择一个或多个视频文件"
+        fileMode: FileDialog.OpenFiles
+        nameFilters: ["视频文件 (*.mp4 *.mkv *.ts *.avi *.mov *.flv *.wmv *.m2ts)"]
+        onAccepted: streamController.addVideos(selectedFiles)
+    }
 
-    // --- 主布局 ---
+    // ---------- Toast 提示 ----------
+    function showToast(msg) {
+        toastText.text = msg
+        toastBox.visible = true
+        toastTimer.restart()
+    }
+
+    Rectangle {
+        id: toastBox
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 28
+        radius: 6
+        color: "#333333"
+        border.color: "#555555"
+        width: toastText.implicitWidth + 28
+        height: toastText.implicitHeight + 14
+        visible: false
+        Text {
+            id: toastText
+            anchors.centerIn: parent
+            color: "#ffffff"; font.pixelSize: 13
+        }
+        Timer { id: toastTimer; interval: 2200; onTriggered: toastBox.visible = false }
+    }
+
+    // ---------- 主布局 ----------
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 20
-        spacing: 15
+        anchors.margins: 16
+        spacing: 10
 
+        // 路径配置
         RowLayout {
             Layout.fillWidth: true
+            spacing: 8
             MyLabel { text: "mediamtx.exe:"; Layout.preferredWidth: 100 }
             MyTextField {
-                id: mediamtxPathInput; Layout.fillWidth: true
+                id: mediamtxPathInput
+                Layout.fillWidth: true
                 text: streamController.mediamtxPath
                 placeholderText: "例如 D:\\MediaMTX\\mediamtx.exe"
-                onTextChanged: streamController.mediamtxPath = text
+                onEditingFinished: streamController.mediamtxPath = text
             }
             MyButton { text: "浏览..."; onClicked: mediamtxDialog.open() }
         }
 
         RowLayout {
             Layout.fillWidth: true
+            spacing: 8
             MyLabel { text: "ffmpeg.exe:"; Layout.preferredWidth: 100 }
             MyTextField {
-                id: ffmpegPathInput; Layout.fillWidth: true
+                id: ffmpegPathInput
+                Layout.fillWidth: true
                 text: streamController.ffmpegPath
                 placeholderText: "例如 D:\\FFmpeg\\bin\\ffmpeg.exe"
-                onTextChanged: streamController.ffmpegPath = text
+                onEditingFinished: streamController.ffmpegPath = text
             }
             MyButton { text: "浏览..."; onClicked: ffmpegDialog.open() }
         }
 
         Rectangle { Layout.fillWidth: true; height: 1; color: "#444444" }
 
+        // 工具栏
         RowLayout {
             Layout.fillWidth: true
-            MyLabel { text: "视频文件:"; Layout.preferredWidth: 100 }
-            MyTextField {
-                id: videoPathInput; Layout.fillWidth: true
-                text: streamController.videoPath
-                placeholderText: "请选择要推流的视频文件"
-                onTextChanged: streamController.videoPath = text
-            }
-            MyButton { text: "浏览..."; onClicked: videoDialog.open() }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            Layout.alignment: Qt.AlignHCenter
-            spacing: 30
-
+            spacing: 10
+            MyButton { text: "导入视频..."; onClicked: videoDialog.open() }
             MyButton {
-                text: "开始推流"; implicitWidth: 120
-                enabled: !streamController.isRunning
+                text: "全部开始"; implicitWidth: 100
+                enabled: streamController.canStartAny
                 onClicked: {
-                    if (mediamtxPathInput.text === "" || ffmpegPathInput.text === "" || videoPathInput.text === "") {
-                        statusText.text = "错误：请确保所有路径都已填写！"
-                        statusText.color = "red"
+                    if (streamController.mediamtxPath === "" || streamController.ffmpegPath === "") {
+                        showToast("请先填写 mediamtx / ffmpeg 路径")
                         return
                     }
-                    statusText.text = "启动中，请稍候..."
-                    streamController.startStream(videoPathInput.text)
+                    streamController.startAll()
                 }
             }
-
             MyButton {
-                text: "一键关闭全部"; implicitWidth: 120
-                enabled: streamController.isRunning
+                text: "全部停止"; implicitWidth: 100
+                enabled: streamController.isAnyRunning
                 onClicked: streamController.stopAll()
             }
-        }
-
-        // 单行进度栏：ffmpeg 的 frame= 进度只覆盖这一行，不进日志
-        RowLayout {
-            Layout.fillWidth: true
-            MyLabel { text: "进度:"; color: "#888888" }
-            MyLabel {
-                id: progressLabel; text: "空闲"
-                color: "#00ff00"; font.family: "Consolas"
-                elide: Text.ElideRight; Layout.fillWidth: true
+            Item { Layout.fillWidth: true }
+            MyLabel { text: "推流 IP:"; color: "#9a9a9a" }
+            MyComboBox {
+                id: ipCombo
+                model: streamController.localIps
+                onActivated: (index) => streamController.selectedIp = currentText
             }
         }
 
-        // 日志区（内容有上限，超过 2 万字符裁剪到 1 万，防止长时间运行内存无限增长）
+        // 视频流列表
         Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            color: "#111111"; border.color: "#444444"; border.width: 1; radius: 4
+            color: "#111111"
+            border.color: "#444444"; border.width: 1; radius: 4
 
-            TextArea {
-                id: statusText; text: "等待操作..."
-                anchors.fill: parent; anchors.margins: 5
-                color: "#00ff00"; readOnly: true
-                font.family: "Consolas"; font.pixelSize: 14
-                wrapMode: TextArea.Wrap; background: null
+            ListView {
+                id: streamList
+                anchors.fill: parent
+                anchors.margins: 4
+                clip: true
+                spacing: 2
+                model: streamController.streamModel
                 ScrollBar.vertical: ScrollBar { }
-                // 始终滚动到底部
-                onContentHeightChanged: contentY = Math.max(0, contentHeight - height)
 
-                function appendLog(msg) {
-                    append(msg)
-                    if (length > 20000)
-                        remove(0, length - 10000)
+                // 状态码: 0 空闲 / 1 等待服务 / 2 启动中 / 3 推流中 / 4 停止中 / 5 错误
+                delegate: Rectangle {
+                    id: streamRow
+
+                    required property int index
+                    required property string name
+                    required property string filePath
+                    required property string streamKey
+                    required property int stateCode
+                    required property string stateText
+                    required property string stats
+                    required property string error
+                    required property bool canStart
+                    required property bool isActive
+
+                    width: streamList.width
+                    height: 68
+                    radius: 4
+                    color: rowHover.hovered ? "#232323" : "#161616"
+
+                    HoverHandler { id: rowHover }
+                    ToolTip {
+                        visible: rowHover.hovered && (streamRow.error !== "" || streamRow.filePath !== "")
+                        delay: 400
+                        text: streamRow.filePath + (streamRow.error !== "" ? ("\n" + streamRow.error) : "")
+                    }
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 10
+
+                        // 状态圆点
+                        Rectangle {
+                            Layout.alignment: Qt.AlignVCenter
+                            width: 12; height: 12; radius: 6
+                            color: ["#888888", "#d9a300", "#4fc1ff", "#2ecc40", "#d9a300", "#ff4d4d"][streamRow.stateCode]
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                MyLabel {
+                                    Layout.fillWidth: true
+                                    text: streamRow.name
+                                    font.bold: true
+                                    elide: Text.ElideMiddle
+                                }
+                                MyLabel {
+                                    visible: streamRow.stateCode === 5 && streamRow.error !== ""
+                                    Layout.maximumWidth: 280
+                                    text: streamRow.error
+                                    color: "#ff6b68"; font.pixelSize: 12
+                                    elide: Text.ElideMiddle
+                                }
+                                MyLabel {
+                                    visible: streamRow.stats !== ""
+                                    text: streamRow.stats
+                                    color: "#3fb950"
+                                    font.family: "Consolas"; font.pixelSize: 12
+                                }
+                                MyLabel {
+                                    text: streamRow.stateText
+                                    color: ["#888888", "#d9a300", "#4fc1ff", "#2ecc40", "#d9a300", "#ff4d4d"][streamRow.stateCode]
+                                    font.pixelSize: 12
+                                }
+                            }
+
+                            MyLabel {
+                                Layout.fillWidth: true
+                                text: "rtsp://" + streamController.selectedIp + ":8554/" + streamRow.streamKey
+                                color: "#56b6c2"
+                                font.family: "Consolas"; font.pixelSize: 12
+                                elide: Text.ElideMiddle
+                            }
+                        }
+
+                        // 行内操作按钮
+                        ColumnLayout {
+                            Layout.alignment: Qt.AlignVCenter
+                            spacing: 4
+                            MyButton {
+                                text: streamRow.canStart ? "启动" : "停止"
+                                implicitWidth: 64; implicitHeight: 26
+                                enabled: streamRow.stateCode !== 4
+                                onClicked: streamRow.canStart
+                                    ? streamController.startStream(streamRow.index)
+                                    : streamController.stopStream(streamRow.index)
+                            }
+                            RowLayout {
+                                spacing: 4
+                                MyButton {
+                                    text: "复制地址"; implicitWidth: 70; implicitHeight: 26
+                                    onClicked: {
+                                        streamController.copyToClipboard(
+                                            "rtsp://" + streamController.selectedIp
+                                            + ":8554/" + streamRow.streamKey)
+                                        showToast("已复制 [" + streamRow.streamKey + "] 的推流地址")
+                                    }
+                                }
+                                MyButton {
+                                    text: "移除"; implicitWidth: 54; implicitHeight: 26
+                                    onClicked: streamController.removeStream(streamRow.index)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 空列表提示
+                Text {
+                    anchors.centerIn: parent
+                    visible: streamList.count === 0
+                    text: "尚未导入视频\n点击上方「导入视频...」选择一个或多个视频文件"
+                    color: "#777777"
+                    horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: 14
+                    lineHeight: 1.4
                 }
             }
         }
-    }
 
-    // 监听 C++ 信号
-    Connections {
-        target: streamController
-
-        function onStatusMessage(msg) {
-            statusText.color = "#ffffff"
-            statusText.appendLog(msg)
-
-            // 启停时复位进度栏，避免残留上一次的旧进度
-            if (msg.includes("正在启动")) {
-                progressLabel.text = "启动中..."
-                progressLabel.color = "#00ff00"
-            } else if (msg.includes("所有进程已关闭")) {
-                progressLabel.text = "空闲"
-                progressLabel.color = "#00ff00"
+        // 汇总 + 批量复制
+        RowLayout {
+            Layout.fillWidth: true
+            MyLabel {
+                text: streamController.summaryText
+                color: "#9a9a9a"; font.pixelSize: 12
             }
-
-            // 当检测到推流成功后，自动弹出对话框让你选 IP
-            if (msg.includes("推流已启动")) {
-                urlDialog.open()
+            Item { Layout.fillWidth: true }
+            MyButton {
+                text: "复制全部地址"; implicitWidth: 110
+                enabled: streamController.isAnyRunning
+                onClicked: {
+                    const n = streamController.copyAllUrls()
+                    showToast(n > 0 ? ("已复制 " + n + " 条推流地址") : "当前没有正在推流的视频")
+                }
             }
         }
 
-        function onErrorOccurred(errMsg) {
-            statusText.color = "red"
-            statusText.appendLog("[错误] " + errMsg)
-            progressLabel.text = "出错"
-            progressLabel.color = "red"
-        }
+        // 日志区(后端环形缓冲,最多 300 行,内存恒定)
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 140
+            color: "#111111"
+            border.color: "#444444"; border.width: 1; radius: 4
 
-        function onProgressMessage(msg) {
-            progressLabel.text = msg
-            progressLabel.color = "#00ff00"
+            ListView {
+                id: logView
+                anchors.fill: parent
+                anchors.margins: 5
+                clip: true
+                spacing: 1
+                model: streamController.logModel
+                ScrollBar.vertical: ScrollBar { }
+
+                delegate: Text {
+                    id: logLineDelegate
+                    required property string message
+                    required property bool isError
+                    width: logView.width
+                    text: message
+                    color: isError ? "#ff6b68" : "#3fb950"
+                    font.family: "Consolas"; font.pixelSize: 12
+                    wrapMode: Text.WrapAnywhere
+                }
+
+                onCountChanged: Qt.callLater(positionViewAtEnd)
+
+                Text {
+                    anchors.centerIn: parent
+                    visible: logView.count === 0
+                    text: "运行日志将在这里显示"
+                    color: "#666666"; font.pixelSize: 12
+                }
+            }
         }
     }
 }
