@@ -5,6 +5,8 @@
 #include <QProcess>
 #include <QUrl>
 
+class QTcpSocket;
+
 class StreamController : public QObject
 {
     Q_OBJECT
@@ -45,6 +47,8 @@ signals:
     // 给 QML 发送状态和错误信息
     void statusMessage(const QString &msg);
     void errorOccurred(const QString &errMsg);
+    // ffmpeg 进度行单独走这个信号：界面单行覆盖显示，不进日志，防止日志无限增长
+    void progressMessage(const QString &msg);
 
 private:
     QProcess *m_mediamtxProc;
@@ -53,8 +57,14 @@ private:
     QString m_ffmpegPath;
     QString m_videoPath;
     bool m_isRunning;
+    bool m_stopping;            // stopAll() 执行期间为 true，用于抑制 finished 处理器里的误报
+    bool m_waitingForPort;      // 正在探测 8554 端口
+    QString m_pendingVideoPath; // 端口就绪后要推流的视频
+    QStringList m_mediamtxTail; // mediamtx 输出的最后几行，退出异常时展示
+    QTcpSocket *m_portProbe;    // 探测 RTSP 端口用，只连不断不收发数据
 
     void setRunning(bool running);
+    void launchFfmpeg();
 };
 
 #endif // STREAMCONTROLLER_H

@@ -191,19 +191,37 @@ ApplicationWindow {
             }
         }
 
-        // 日志区
+        // 单行进度栏：ffmpeg 的 frame= 进度只覆盖这一行，不进日志
+        RowLayout {
+            Layout.fillWidth: true
+            MyLabel { text: "进度:"; color: "#888888" }
+            MyLabel {
+                id: progressLabel; text: "空闲"
+                color: "#00ff00"; font.family: "Consolas"
+                elide: Text.ElideRight; Layout.fillWidth: true
+            }
+        }
+
+        // 日志区（内容有上限，超过 2 万字符裁剪到 1 万，防止长时间运行内存无限增长）
         Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             color: "#111111"; border.color: "#444444"; border.width: 1; radius: 4
 
-            ScrollView {
+            TextArea {
+                id: statusText; text: "等待操作..."
                 anchors.fill: parent; anchors.margins: 5
-                TextArea {
-                    id: statusText; text: "等待操作..."
-                    color: "#00ff00"; readOnly: true
-                    font.family: "Consolas"; font.pixelSize: 14
-                    wrapMode: TextArea.Wrap; background: null
+                color: "#00ff00"; readOnly: true
+                font.family: "Consolas"; font.pixelSize: 14
+                wrapMode: TextArea.Wrap; background: null
+                ScrollBar.vertical: ScrollBar { }
+                // 始终滚动到底部
+                onContentHeightChanged: contentY = Math.max(0, contentHeight - height)
+
+                function appendLog(msg) {
+                    append(msg)
+                    if (length > 20000)
+                        remove(0, length - 10000)
                 }
             }
         }
@@ -214,8 +232,17 @@ ApplicationWindow {
         target: streamController
 
         function onStatusMessage(msg) {
-            statusText.text += "\n" + msg
             statusText.color = "#ffffff"
+            statusText.appendLog(msg)
+
+            // 启停时复位进度栏，避免残留上一次的旧进度
+            if (msg.includes("正在启动")) {
+                progressLabel.text = "启动中..."
+                progressLabel.color = "#00ff00"
+            } else if (msg.includes("所有进程已关闭")) {
+                progressLabel.text = "空闲"
+                progressLabel.color = "#00ff00"
+            }
 
             // 当检测到推流成功后，自动弹出对话框让你选 IP
             if (msg.includes("推流已启动")) {
@@ -224,8 +251,15 @@ ApplicationWindow {
         }
 
         function onErrorOccurred(errMsg) {
-            statusText.text += "\n[错误] " + errMsg
             statusText.color = "red"
+            statusText.appendLog("[错误] " + errMsg)
+            progressLabel.text = "出错"
+            progressLabel.color = "red"
+        }
+
+        function onProgressMessage(msg) {
+            progressLabel.text = msg
+            progressLabel.color = "#00ff00"
         }
     }
 }
