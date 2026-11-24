@@ -1,0 +1,6 @@
+# Build artifacts
+build/
+dist/
+.qtcreator/
+verify-shot.png
+RTSP-win64.zip
