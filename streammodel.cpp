@@ -1,5 +1,6 @@
 #include "streammodel.h"
 #include <QFileInfo>
+#include <QRegularExpression>
 
 StreamItem::StreamItem(const QString &videoPath, const QString &streamKey, QObject *parent)
     : QObject(parent)
@@ -26,6 +27,12 @@ StreamItem::StreamItem(const QString &videoPath, const QString &streamKey, QObje
         setState(Error);
         emit logLine(QStringLiteral("[%1] %2").arg(m_key, m_error), true);
         emit processEnded();
+    });
+
+    // ffmpeg 的进度都在 stderr;stdout 正常是空的,但仍然要读掉,
+    // 否则哪天它写入较多内容,管道写满会让这一路假死(进程活着但不推流)。
+    connect(m_proc, &QProcess::readyReadStandardOutput, this, [this](){
+        m_proc->readAllStandardOutput();
     });
 
     // 解析 ffmpeg 输出:进度行(frame=)更新 statsText,不进日志;
@@ -177,11 +184,15 @@ void StreamItem::killNow()
 {
     if (m_proc->state() == QProcess::NotRunning)
         return;
-    m_proc->terminate();
-    if (!m_proc->waitForFinished(600)) {
-        m_proc->kill();
-        m_proc->waitForFinished(400);
-    }
+    // 控制台程序(ffmpeg)收不到 WM_CLOSE,terminate() 等着也是白等,直接强杀
+    m_killTimer->stop();
+    m_proc->kill();
+}
+
+void StreamItem::waitStopped(int msecs)
+{
+    if (m_proc->state() != QProcess::NotRunning)
+        m_proc->waitForFinished(msecs);
 }
 
 // ---------------------------------------------------------------- StreamModel

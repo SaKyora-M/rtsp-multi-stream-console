@@ -3,10 +3,8 @@
 
 #include <QAbstractListModel>
 #include <QProcess>
+#include <QStringList>
 #include <QTimer>
-#include <QRegularExpression>
-
-class QFileInfo;
 
 /*
  * 一路推流 = 一个视频 + 一个 ffmpeg 进程,推到 rtsp://127.0.0.1:8554/<streamKey>
@@ -42,7 +40,8 @@ public:
     void launch(const QString &ffmpegPath); // 服务就绪后拉起 ffmpeg
     void stop();                           // 停止(异步)
     void reset();                          // 服务启动失败时,把排队条目收回空闲
-    void killNow();                        // 应用退出时同步终结
+    void killNow();                        // 退出时强杀,不等待(快)
+    void waitStopped(int msecs);           // 退出时统一回收,避免串行等待
 
 signals:
     void stateChanged();

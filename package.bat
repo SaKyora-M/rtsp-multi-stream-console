@@ -1,30 +1,44 @@
 @echo off
 setlocal enabledelayedexpansion
 rem ============================================================
-rem  RTSP packaging script (Qt 6.11.1 MinGW 64-bit / Release)
-rem  Usage: double-click, or run from a terminal:  package.bat
-rem  Output: .\dist\  (folder to hand out)  +  RTSP-win64.zip
+rem  RTSP 多路推流控制台 - 打包脚本 (Release + windeployqt + zip)
+rem  Usage: 双击运行, 或在终端执行  package.bat
+rem  Output: .\dist\  (可直接分发)  +  RTSP-win64_V<版本>.zip
+rem
+rem  三个工具路径都可以用环境变量覆盖, 默认值是开发机上的 Qt 位置:
+rem    QTDIR       Qt 安装目录 (需含 bin\windeployqt.exe)
+rem    MINGW       MinGW 工具链目录
+rem    CMAKE_EXE   cmake.exe 完整路径
+rem    APP_VERSION 版本号, 只影响 zip 文件名
 rem ============================================================
 
 set "SRC=%~dp0"
 if "%SRC:~-1%"=="\" set "SRC=%SRC:~0,-1%"
-set "QTDIR=D:\QT\6.11.1\mingw_64"
-set "MINGW=D:\QT\Tools\mingw1310_64"
-set "CMAKE=D:\QT\Tools\CMake_64\bin\cmake.exe"
+
+if not defined QTDIR set "QTDIR=D:\QT\6.11.1\mingw_64"
+if not defined MINGW set "MINGW=D:\QT\Tools\mingw1310_64"
+if not defined CMAKE_EXE set "CMAKE_EXE=D:\QT\Tools\CMake_64\bin\cmake.exe"
+if not defined APP_VERSION set "APP_VERSION=3.0"
+
+set "CMAKE=%CMAKE_EXE%"
 set "BUILD=%SRC%\build\win-release"
 set "DIST=%SRC%\dist"
-set "ZIP=%SRC%\RTSP-win64.zip"
+set "ZIP=%SRC%\RTSP-win64_V%APP_VERSION%.zip"
 
 if not exist "%QTDIR%\bin\windeployqt.exe" (
     echo [ERROR] Qt not found: %QTDIR%
+    echo         请设置环境变量 QTDIR 指向你的 Qt 安装目录, 例如:
+    echo         set QTDIR=C:\Qt\6.11.1\mingw_64
     exit /b 1
 )
 if not exist "%CMAKE%" (
     echo [ERROR] cmake not found: %CMAKE%
+    echo         请设置环境变量 CMAKE_EXE 指向 cmake.exe
     exit /b 1
 )
 if not exist "%MINGW%\bin\mingw32-make.exe" (
     echo [ERROR] MinGW not found: %MINGW%
+    echo         请设置环境变量 MINGW 指向你的 MinGW 工具链目录
     exit /b 1
 )
 

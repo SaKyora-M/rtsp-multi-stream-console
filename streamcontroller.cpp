@@ -6,6 +6,23 @@
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QTcpSocket>
+#include <QUdpSocket>
+
+namespace {
+
+// 系统"出网"会用哪张网卡上的地址。UDP connect 不会真发包,只是让内核选路;
+// 这是判断"同事能不能连到"最可靠的判据——VirtualBox / Hyper-V 的主机网段没有默认路由。
+QString outboundIp()
+{
+    QUdpSocket probe;
+    probe.connectToHost(QHostAddress(QStringLiteral("8.8.8.8")), 53);
+    const QHostAddress local = probe.localAddress();
+    if (local.isNull() || local.isLoopback())
+        return {};
+    return local.toString();
+}
+
+} // namespace
 
 StreamController::StreamController(QObject *parent)
     : QObject(parent)
@@ -23,7 +40,9 @@ StreamController::StreamController(QObject *parent)
     refreshLocalIps();
     if (m_localIps.isEmpty())
         m_localIps << QStringLiteral("127.0.0.1");
-    m_selectedIp = m_localIps.first();
+    // 记住上次选的推流 IP(仍然存在的才用,否则退回第一个)
+    const QString savedIp = settings.value("net/selectedIp").toString();
+    m_selectedIp = m_localIps.contains(savedIp) ? savedIp : m_localIps.first();
 
     m_serverKillTimer->setSingleShot(true);
     connect(m_serverKillTimer, &QTimer::timeout, this, [this](){
@@ -99,16 +118,18 @@ StreamController::StreamController(QObject *parent)
 
 StreamController::~StreamController()
 {
-    // 退出时同步终结所有子进程,防止孤儿 ffmpeg/mediamtx 占用 8554
+    // 退出时先全部强杀(不做串行等待),再统一回收一次:
+    // 否则 N 路流就要卡 N 秒,表现和"关不掉/卡死"一样。
     for (StreamItem *it : m_model->items())
         it->killNow();
+    for (StreamItem *it : m_model->items())
+        it->waitStopped(300);
+
     if (m_serverProc->state() != QProcess::NotRunning) {
         m_stoppingServer = true;
-        m_serverProc->terminate();
-        if (!m_serverProc->waitForFinished(800)) {
-            m_serverProc->kill();
-            m_serverProc->waitForFinished(400);
-        }
+        m_serverKillTimer->stop();
+        m_serverProc->kill();
+        m_serverProc->waitForFinished(600);
     }
 }
 
@@ -144,6 +165,7 @@ void StreamController::setSelectedIp(const QString &ip)
 {
     if (m_selectedIp != ip && !ip.isEmpty()) {
         m_selectedIp = ip;
+        QSettings().setValue("net/selectedIp", m_selectedIp);
         emit selectedIpChanged();
     }
 }
@@ -224,21 +246,31 @@ void StreamController::connectItem(StreamItem *item)
     });
 }
 
-// 流名:文件名清理为 [A-Za-z0-9_-](URL 复制粘贴安全),全中文/过短回退 stream<N>,重名加序号
+// 流名:文件名清理为 [A-Za-z0-9_-](URL 复制粘贴安全);全中文/全符号回退 stream<N>,重名加序号
 QString StreamController::uniqueKey(const QString &fileName) const
 {
     const QString base = QFileInfo(fileName).completeBaseName();
     QString key;
+    bool hasAlnum = false;
     for (const QChar &c : base) {
         const ushort u = c.unicode();
-        if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')
-            || u == '-' || u == '_') {
+        if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) {
+            key += c;
+            hasAlnum = true;
+        } else if (u == '-' || u == '_') {
             key += c;
         } else {
             key += '_';
         }
     }
-    if (key.size() < 2)
+    // 去掉首尾下划线:"我的视频abc" 变成 "abc" 而不是 "___abc"
+    while (key.startsWith('_'))
+        key.remove(0, 1);
+    while (key.endsWith('_'))
+        key.chop(1);
+
+    // 全中文文件名会得到 "____" 这种路径,既难用也没法排查,统一退回 stream<N>
+    if (key.size() < 2 || !hasAlnum)
         key = QStringLiteral("stream");
 
     QSet<QString> existing;
@@ -345,6 +377,16 @@ void StreamController::ensureServerRunning()
         return;
     }
 
+    // 旧进程可能还在退出过程中(terminate 对控制台程序无效,要等 1.5 秒才被强杀)。
+    // 此时直接 start() 会被 Qt 静默拒绝,而探测又连得上即将死掉的服务,
+    // 结果就是"点完全部停止马上点全部开始 -> 所有流报错"。这里先强杀干净再启动。
+    if (m_serverProc->state() != QProcess::NotRunning) {
+        m_stoppingServer = true; // 这是主动替换,finished 不需要报错
+        m_serverKillTimer->stop();
+        m_serverProc->kill();
+        m_serverProc->waitForFinished(1500);
+    }
+
     log("==================================");
     log("正在启动 MediaMTX...");
     m_stoppingServer = false;
@@ -352,7 +394,11 @@ void StreamController::ensureServerRunning()
     QFileInfo info(m_mediamtxPath);
     m_serverProc->setWorkingDirectory(info.absolutePath()); // 确保能读同目录配置和依赖
     m_serverProc->start(m_mediamtxPath);
-    // 启动失败由 errorOccurred(FailedToStart) 处理;端口就绪由探测处理
+
+    // 同步启动失败(exe 不存在/无权限)已由 errorOccurred 处理并收尾,不必再探测;
+    // 而"启动后立刻退出"(端口被占)不会走到这里,探测继续跑,由超时逻辑收尾。
+    if (m_serverProc->state() == QProcess::NotRunning)
+        return;
 
     startProbe(5000);
 }
@@ -394,17 +440,18 @@ void StreamController::serverStartFailed(const QString &reason)
     recomputeSummary();
 }
 
-void StreamController::stopServer()
+bool StreamController::stopServer()
 {
     m_serverReady = false;
     m_probing = false;
     m_probe->abort();
     if (m_serverProc->state() == QProcess::NotRunning)
-        return;
+        return false;
     m_stoppingServer = true;
     log(QStringLiteral("正在停止 MediaMTX..."));
     m_serverProc->terminate();
     m_serverKillTimer->start(1500);
+    return true;
 }
 
 void StreamController::maybeStopServer()
@@ -417,8 +464,9 @@ void StreamController::maybeStopServer()
         if (it->isActive())
             return;
     }
-    stopServer();
-    log(QStringLiteral("所有流已停止,MediaMTX 服务已自动关闭。"));
+    // 复用的是外部(残留)服务时我们并没有关它,别打这句误导人的日志
+    if (stopServer())
+        log(QStringLiteral("所有流已停止,MediaMTX 服务已自动关闭。"));
 }
 
 void StreamController::recomputeSummary()
@@ -471,13 +519,64 @@ void StreamController::copyToClipboard(const QString &text)
 
 void StreamController::refreshLocalIps()
 {
-    QStringList ips;
-    for (const QHostAddress &address : QNetworkInterface::allAddresses()) {
-        if (address.protocol() == QAbstractSocket::IPv4Protocol && address != QHostAddress::LocalHost)
-            ips.append(address.toString());
+    // 只保留 up && running 的网卡,排除回环和 169.254 链路本地地址。
+    // 虚拟网卡(VMware/Hyper-V/WSL 等)不隐藏——万一同事就在 VPN/ZeroTier 网段,
+    // 隐藏了反而用不了;只把它们排到后面,保证默认选中真实网卡。
+    static const QStringList virtualHints {
+        QStringLiteral("vmware"),   QStringLiteral("virtualbox"), QStringLiteral("vbox"),
+        QStringLiteral("hyper-v"),  QStringLiteral("vethernet"),  QStringLiteral("virtual"),
+        QStringLiteral("tap-"),     QStringLiteral("wintun"),     QStringLiteral("wsl"),
+        QStringLiteral("docker"),   QStringLiteral("zerotier"),   QStringLiteral("tailscale"),
+        QStringLiteral("bluetooth"),
+    };
+
+    QStringList realIps;
+    QStringList virtualIps;
+    const QList<QNetworkInterface> ifaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface &iface : ifaces) {
+        const QNetworkInterface::InterfaceFlags flags = iface.flags();
+        if (!(flags & QNetworkInterface::IsUp) || !(flags & QNetworkInterface::IsRunning))
+            continue;
+        if (flags & QNetworkInterface::IsLoopBack)
+            continue;
+
+        const QString desc = (iface.name() + QLatin1Char(' ') + iface.humanReadableName()).toLower();
+        bool isVirtual = false;
+        for (const QString &hint : virtualHints) {
+            if (desc.contains(hint)) {
+                isVirtual = true;
+                break;
+            }
+        }
+
+        const QList<QNetworkAddressEntry> entries = iface.addressEntries();
+        for (const QNetworkAddressEntry &entry : entries) {
+            const QHostAddress addr = entry.ip();
+            if (addr.protocol() != QAbstractSocket::IPv4Protocol)
+                continue;
+            if (addr.isLoopback() || addr.isLinkLocal())
+                continue;
+            const QString ip = addr.toString();
+            if (realIps.contains(ip) || virtualIps.contains(ip))
+                continue;
+            if (isVirtual)
+                virtualIps << ip;
+            else
+                realIps << ip;
+        }
     }
+
+    QStringList ips = realIps + virtualIps;
+
+    // 把出网地址提到第一个:默认选中的就是同事能连上的那个,
+    // 免得机器上装了 VirtualBox/Hyper-V 时默认落在一个不通的网段。
+    const int preferredIndex = ips.indexOf(outboundIp());
+    if (preferredIndex > 0)
+        ips.move(preferredIndex, 0);
+
     if (ips.isEmpty())
-        ips.append(QStringLiteral("127.0.0.1"));
+        ips << QStringLiteral("127.0.0.1");
+
     if (m_localIps != ips) {
         m_localIps = ips;
         emit localIpsChanged();

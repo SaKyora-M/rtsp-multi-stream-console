@@ -205,6 +205,14 @@ ApplicationWindow {
             MyComboBox {
                 id: ipCombo
                 model: streamController.localIps
+                // 持久化的 IP 未必在列表第一个,启动/刷新时同步一次选中项
+                function syncToSelected() {
+                    const i = streamController.localIps.indexOf(streamController.selectedIp)
+                    if (i >= 0)
+                        currentIndex = i
+                }
+                Component.onCompleted: syncToSelected()
+                onCountChanged: syncToSelected()
                 onActivated: (index) => streamController.selectedIp = currentText
             }
         }
@@ -326,7 +334,9 @@ ApplicationWindow {
                                         streamController.copyToClipboard(
                                             "rtsp://" + streamController.selectedIp
                                             + ":8554/" + streamRow.streamKey)
-                                        showToast("已复制 [" + streamRow.streamKey + "] 的推流地址")
+                                        showToast(streamRow.stateCode === 3
+                                            ? "已复制 [" + streamRow.streamKey + "] 的推流地址"
+                                            : "[" + streamRow.streamKey + "] 还没在推流，地址已复制但暂时访问不了")
                                     }
                                 }
                                 MyButton {
@@ -364,7 +374,9 @@ ApplicationWindow {
                 enabled: streamController.isAnyRunning
                 onClicked: {
                     const n = streamController.copyAllUrls()
-                    showToast(n > 0 ? ("已复制 " + n + " 条推流地址") : "当前没有正在推流的视频")
+                    showToast(n > 0
+                        ? ("已复制 " + n + " 条推流地址")
+                        : "还没有状态为「推流中」的地址，启动中的请稍等一两秒")
                 }
             }
         }

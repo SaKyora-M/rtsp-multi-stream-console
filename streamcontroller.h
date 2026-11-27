@@ -96,7 +96,7 @@ private:
     void startProbe(int timeoutMs);
     void launchPending();           // 服务就绪后,把所有排队条目拉起来
     void serverStartFailed(const QString &reason);
-    void stopServer();
+    bool stopServer();              // 返回是否真的终结了一个进程(复用外部服务时返回 false)
     void maybeStopServer();         // 没有任何活跃流时自动关服务
     void recomputeSummary();
     void connectItem(StreamItem *item);

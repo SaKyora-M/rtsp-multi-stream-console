@@ -1,6 +1,18 @@
-# Build artifacts
+# ---- 构建产物 ----
 build/
 dist/
 .qtcreator/
+*.user
+
+# ---- 发行包(发版走 GitHub Releases,不进 git) ----
+*.zip
+
+# ---- 本地工具/会话文件(可能含私钥,绝不入库) ----
+.zcode/
+auto.key
+auto.crt
 verify-shot.png
-RTSP-win64.zip
+
+# ---- 系统 ----
+Thumbs.db
+.DS_Store
